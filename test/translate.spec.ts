@@ -432,6 +432,27 @@ test('Responses translator: response.failed maps context overflow and quota', ()
   )
 })
 
+test('Anthropic history skips blank text without removing real content or tool calls', () => {
+  const blank = { type: 'text' as const, text: '' }
+  const history = [
+    message('system', [blank]),
+    message('user', [{ type: 'text', text: 'First transcript' }]),
+    message('assistant', [blank]),
+    message('user', [{ type: 'text', text: ' Next transcript ' }]),
+    message('assistant', [blank, toolCall('call-1', 'bash', '{}')]),
+    message('user', [toolResult('call-1', 'done'), blank]),
+  ]
+  assert.deepEqual(toAnthropicSystem(undefined, history), toAnthropicSystem())
+  assert.deepEqual(toAnthropicMessages(history), [
+    { role: 'user', content: [
+      { type: 'text', text: 'First transcript' },
+      { type: 'text', text: ' Next transcript ' },
+    ] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'call-1', name: 'bash', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-1', content: 'done' }] },
+  ])
+})
+
 test('toAnthropicMessages: merge, tool_use input parsing, tool_result', () => {
   const messages = toAnthropicMessages([
     message('system', [{ type: 'text', text: 'system text' }]),
@@ -741,13 +762,7 @@ test('Anthropic translator: stop reasons and empty completion', () => {
     { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 0 } },
     { type: 'message_stop' },
   ])
-  assert.deepEqual(empty.at(-1), {
-    type: 'finish',
-    reason: {
-      kind: 'error',
-      failure: { message: 'model returned a completed response with no content', code: 'EMPTY_RESPONSE' },
-    },
-  })
+  assert.deepEqual(empty.at(-1), { type: 'finish', reason: { kind: 'stop' } })
   const usageIndex = empty.findIndex(chunk => chunk.type === 'usage')
   assert.ok(usageIndex >= 0 && usageIndex < empty.length - 1, 'usage comes before finish')
 })

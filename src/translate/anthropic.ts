@@ -202,7 +202,7 @@ function assistantWireBlock(
 ): Record<string, unknown> | undefined {
   switch (block.type) {
     case 'text':
-      return { type: 'text', text: block.text }
+      return block.text.trim() ? { type: 'text', text: block.text } : undefined
     case 'tool-call':
       return { type: 'tool_use', id: toolId(String(block.id)), name: block.name, input: parseToolInput(block.arguments) }
     case 'image':
@@ -398,7 +398,7 @@ function toolResultContent(block: ResolvedToolResultBlock): string | Record<stri
   }
   const content: Record<string, unknown>[] = []
   for (const part of block.content) {
-    if (part.type === 'text' && part.text.length > 0) content.push({ type: 'text', text: part.text })
+    if (part.type === 'text' && part.text.trim()) content.push({ type: 'text', text: part.text })
     if (part.type === 'image' && 'dataBase64' in part) {
       content.push({ type: 'image', source: { type: 'base64', media_type: part.mediaType, data: part.dataBase64 } })
     }
@@ -610,6 +610,7 @@ export function assembleAnthropicMessages(
           break
         }
         case 'text':
+          if (!block.text.trim()) break
           blocks.push({
             type: 'text',
             text: message.role === 'system'
@@ -791,11 +792,11 @@ export function toAnthropicSystem(
   ttl?: PromptCacheTtl,
 ): Record<string, unknown>[] {
   const blocks: Record<string, unknown>[] = [{ type: 'text', text: CLAUDE_CODE_IDENTITY }]
-  if (system !== undefined && system.length > 0) blocks.push({ type: 'text', text: system })
+  if (system?.trim()) blocks.push({ type: 'text', text: system })
   const history = messages ?? []
   for (const message of history.slice(0, conversationStart(history))) {
     for (const block of message.content) {
-      if (block.type === 'text') blocks.push({ type: 'text', text: block.text })
+      if (block.type === 'text' && block.text.trim()) blocks.push({ type: 'text', text: block.text })
     }
   }
   // `tools` renders ahead of `system`, so this one marker caches both. It is
@@ -897,6 +898,7 @@ export interface AnthropicStreamEvent {
   type: string
   index?: number
   message?: {
+    content?: unknown[]
     usage?: {
       input_tokens?: number
       output_tokens?: number
@@ -1010,6 +1012,8 @@ export class AnthropicStreamTranslator {
    */
   constructor(private readonly binding?: ThinkingBinding) {}
   private sawAnyBlock = false
+  /** Only a start → explicit end_turn → stop with no content frames is a silent turn. */
+  private silentTurn: 'await-start' | 'await-end-turn' | 'await-stop' | 'ineligible' = 'await-start'
   private pendingUsage: { inputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number } | undefined
   private outputTokens: number | undefined
   private stopReason: 'stop' | 'tool-calls' | 'max-tokens' = 'stop'
@@ -1094,6 +1098,11 @@ export class AnthropicStreamTranslator {
     const chunks: StreamChunk[] = []
     switch (event.type) {
       case 'message_start': {
+        const content = event.message?.content
+        this.silentTurn = this.silentTurn === 'await-start' && event.message != null
+          && typeof event.message === 'object' && !Array.isArray(event.message)
+          && (content === undefined || Array.isArray(content) && content.length === 0)
+          ? 'await-end-turn' : 'ineligible'
         const usage = event.message?.usage
         if (usage !== undefined) {
           this.pendingUsage = {
@@ -1110,6 +1119,7 @@ export class AnthropicStreamTranslator {
         return chunks
       }
       case 'content_block_start': {
+        this.silentTurn = 'ineligible'
         const wireIndex = event.index ?? 0
         const block = event.content_block
         switch (block?.type) {
@@ -1153,6 +1163,7 @@ export class AnthropicStreamTranslator {
         return chunks
       }
       case 'content_block_delta': {
+        this.silentTurn = 'ineligible'
         const wireIndex = event.index ?? 0
         const block = this.blocks.get(wireIndex)
         const delta = event.delta
@@ -1188,6 +1199,7 @@ export class AnthropicStreamTranslator {
         return chunks
       }
       case 'content_block_stop': {
+        this.silentTurn = 'ineligible'
         const wireIndex = event.index ?? 0
         const block = this.blocks.get(wireIndex)
         if (block === undefined) return chunks
@@ -1196,6 +1208,8 @@ export class AnthropicStreamTranslator {
         return chunks
       }
       case 'message_delta': {
+        this.silentTurn = this.silentTurn === 'await-end-turn' && event.delta?.stop_reason === 'end_turn'
+          ? 'await-stop' : 'ineligible'
         if (event.usage?.output_tokens !== undefined) this.outputTokens = event.usage.output_tokens
         // When the server runs a tool search inside the turn, `message_start` reports only the first iteration's input;
         // `message_delta` then carries the cumulative total. Replace the start figures only for the fields it sends,
@@ -1234,6 +1248,12 @@ export class AnthropicStreamTranslator {
         for (const [wireIndex, block] of [...this.blocks]) {
           this.blocks.delete(wireIndex)
           this.close(block, chunks)
+        }
+        if (this.silentTurn === 'await-stop') {
+          // Give the harness a durable assistant block without adding visible text.
+          const silent = this.open(0, 'text', chunks)
+          this.blocks.delete(0)
+          this.close(silent, chunks)
         }
         this.emitUsage(chunks)
         if (this.stopReason === 'stop' && !this.sawAnyBlock) {
@@ -1280,6 +1300,7 @@ export async function* streamAnthropic(
     let event: AnthropicStreamEvent
     try {
       event = JSON.parse(sseEvent.data) as AnthropicStreamEvent
+      if (event === null || typeof event?.type !== 'string') throw new Error('missing SSE event type')
     } catch {
       throw new LlmError(`malformed SSE payload: ${sseEvent.data.slice(0, 120)}`, 'MALFORMED_RESPONSE')
     }
